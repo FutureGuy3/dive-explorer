@@ -21,8 +21,9 @@ const sync = createSync({
   appName: 'DIVE EXPLORER',
   fields: ['memo', 'primarySwimmer', 'referencedSwimmers', 'order', 'youtubeUrl'], // あとから変わる項目。ほかは最初の1回だけ送る
   orderField: 'order',
-  ids: () => window.dbGetAllKeys(),
-  get: (id) => window.dbGetOne(id),
+  ids: async () => { await window.reloadSessions(); return window.dbGetAllKeys(); },
+  get: (id) => window.dbGetLight(id), // 画像を含まない軽いデータ
+  getFull: (id) => window.dbGetOne(id),
   put: (s) => window.dbPut(s),
   remove: (id) => window.dbDelete(id),
   sourceKey: (s) => (s.daPayload?.exportedAt ? `${s.daPayload.exportedAt}|${s.daPayload.videoFileName || ''}` : ''),

@@ -107,6 +107,7 @@
   .pinCell .pinSwimmer{color:var(--text);font-weight:700;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
   .pinCell .pinMemo{color:var(--text);margin-top:2px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;
     overflow:hidden;overflow-wrap:anywhere;min-height:1.35em;}
+  #preparing{position:fixed;inset:0;z-index:900;display:flex;align-items:center;justify-content:center;text-align:center;white-space:pre-wrap;padding:24px;background:var(--bg);color:var(--text);font-size:14px;line-height:1.7;}
   #tableWrap{flex:1;overflow:auto;padding:0 0 24px;}
   table#compareTable{border-collapse:collapse;font-size:11.5px;font-family:var(--mono);}
   table#compareTable th,table#compareTable td{
@@ -404,6 +405,14 @@
      youtubeUrl,            // v24: 動画のYouTubeリンク(任意。利用者が貼り付けた文字列そのまま)
      daPayload              // DA側のJSON全体(result, blockResult, resultCopyLines, 画像など)
    }
+
+   v35: 件数が増えると、起動時に全件の原寸画像を読むため固まっていた。保存を2つに分ける。
+    - DiveExplorerDB(従来のまま): 1件まるごと。画像を大きく開く・書き出す・同期で送るときだけ、1件ずつ読む
+    - DiveExplorerView: 一覧用の軽いデータ。light=1件ごとの表示に要る分と、あとから編集する項目
+      (メモ・泳者名・参照・並び順・YouTube)、thumbs=縮小画像、info=項目の説明(どの件もほぼ同じなので共有)
+   編集する項目は light のほうが正。DiveExplorerDB 側には読み込んだ時点の値が残る(dbGetOne が合わせて返す)。
+   light がない件は、開いたときに DiveExplorerDB から1件ずつ作る。
+   sessions[] に入るのは light(light:true が付く)。daPayload に画像は入っていない。
 ============================================================ */
 
 const DB_NAME = 'DiveExplorerDB';
@@ -429,36 +438,134 @@ function openDB(){
     req.onerror = ()=>reject(req.error);
   });
 }
-async function dbGetAll(){
-  const db = await openDB();
+const VIEW_DB_NAME = 'DiveExplorerView';
+const VIEW_STORES = ['light', 'thumbs', 'info'];
+function openViewDB(){
   return new Promise((resolve, reject)=>{
-    const tx = db.transaction(STORE, 'readonly');
-    const req = tx.objectStore(STORE).getAll();
+    const req = indexedDB.open(VIEW_DB_NAME, 1);
+    req.onupgradeneeded = ()=>{ VIEW_STORES.forEach(n=>req.result.createObjectStore(n)); };
     req.onsuccess = ()=>resolve(req.result);
     req.onerror = ()=>reject(req.error);
   });
 }
-async function dbPut(session){
-  const db = await openDB();
+// 1つの取引を行い、actが返したリクエストの結果を返す
+async function dbRun(open, stores, mode, act){
+  const db = await open();
   return new Promise((resolve, reject)=>{
-    const tx = db.transaction(STORE, 'readwrite');
-    tx.objectStore(STORE).put(session);
-    tx.oncomplete = ()=>{ if(window.deSync) deSync.saved(session.id); resolve(); };
-    tx.onerror = ()=>reject(tx.error);
+    const tx = db.transaction(stores, mode);
+    const req = act(tx);
+    db.close(); // 取引が終わってから閉じる
+    tx.oncomplete = ()=>resolve(req ? req.result : undefined);
+    tx.onerror = tx.onabort = ()=>reject(tx.error);
   });
+}
+const infoCache = new Map();   // 説明(metricInfo)。番号 → 中身
+const thumbCache = new Map();  // 縮小画像。id → {traj, block}
+function textKey(t){
+  let h = 5381;
+  for(let i=0; i<t.length; i++) h = (h*33 ^ t.charCodeAt(i)) | 0;
+  return t.length + '_' + (h>>>0).toString(36);
+}
+// 原寸画像から縮小画像を作る。表示幅105pxの3倍。読めない画像は size だけ仮の値にする
+async function makeThumb(url){
+  if(!url) return {size:null, src:null};
+  try{
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const w = Math.min(315, img.naturalWidth), h = Math.max(1, Math.round(w*img.naturalHeight/img.naturalWidth));
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const g = c.getContext('2d');
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(img, 0, 0, w, h);
+    const src = c.toDataURL('image/jpeg', 0.82);
+    const size = [img.naturalWidth, img.naturalHeight];
+    c.width = c.height = 0; img.removeAttribute('src'); // メモリをすぐ手放す(iPad対策)
+    return {size, src};
+  }catch(e){ return {size:[105, 60], src:null}; }
+}
+// 1件まるごとのデータから、一覧用のデータを作って保存する
+async function saveLight(session){
+  const {daPayload, ...fields} = session;
+  const p = daPayload || {};
+  const traj = await makeThumb(p.trajectoryImageDataUrl);
+  const block = await makeThumb(p.blockPhaseImageDataUrl);
+  const infoText = p.metricInfo ? JSON.stringify(p.metricInfo) : '';
+  const infoId = infoText ? textKey(infoText) : null;
+  const light = {...fields, light:true, infoId, images:{traj:traj.size, block:block.size},
+    daPayload:{appVersion:p.appVersion, exportedAt:p.exportedAt, videoFileName:p.videoFileName, resultCopyLines:p.resultCopyLines}};
+  await dbRun(openViewDB, VIEW_STORES, 'readwrite', tx=>{
+    tx.objectStore('light').put(light, session.id);
+    tx.objectStore('thumbs').put({traj:traj.src, block:block.src}, session.id);
+    if(infoId) tx.objectStore('info').put(p.metricInfo, infoId);
+  });
+  thumbCache.delete(session.id);
+}
+// sessionが一覧用(light:true)なら編集した項目だけを、まるごとなら全部を保存する
+async function dbPut(session){
+  if(session.light){
+    const {metricInfo, ...payload} = session.daPayload; // 説明は info にあるので重ねて保存しない
+    await dbRun(openViewDB, ['light'], 'readwrite', tx=>{ tx.objectStore('light').put({...session, daPayload:payload}, session.id); });
+  }else{
+    await dbRun(openDB, [STORE], 'readwrite', tx=>{ tx.objectStore(STORE).put(session); });
+    await saveLight(session);
+  }
+  if(window.deSync) deSync.saved(session.id);
 }
 // localOnly: この端末からだけ消す(同期しても、ほかの端末やGoogleドライブからは消さない)
 async function dbDelete(id, localOnly){
-  const db = await openDB();
-  return new Promise((resolve, reject)=>{
-    const tx = db.transaction(STORE, 'readwrite');
-    tx.objectStore(STORE).delete(id);
-    tx.oncomplete = ()=>{ if(window.deSync && !localOnly) deSync.deleted(id); resolve(); };
-    tx.onerror = ()=>reject(tx.error);
-  });
+  await dbRun(openDB, [STORE], 'readwrite', tx=>{ tx.objectStore(STORE).delete(id); });
+  await dropLight([id]);
+  if(window.deSync && !localOnly) deSync.deleted(id);
 }
-async function reloadSessions(){
-  sessions = await dbGetAll();
+async function dropLight(ids){
+  await dbRun(openViewDB, ['light', 'thumbs'], 'readwrite', tx=>{
+    ids.forEach(id=>{ tx.objectStore('light').delete(id); tx.objectStore('thumbs').delete(id); });
+  });
+  ids.forEach(id=>thumbCache.delete(id));
+}
+function dbGetLight(id){ return dbRun(openViewDB, ['light'], 'readonly', tx=>tx.objectStore('light').get(id)); }
+
+function showPreparing(n, total){
+  let box = document.getElementById('preparing');
+  if(n===null){ if(box) box.remove(); return; }
+  if(!box){
+    box = document.createElement('div');
+    box.id = 'preparing';
+    document.body.appendChild(box);
+  }
+  box.textContent = '一覧用の縮小画像を作っています '+n+' / '+total+'\n\n1件につき1回だけの作業です。途中で閉じても、次は続きから始まります。';
+}
+// 一覧用のデータを、DiveExplorerDBにある件とそろえる(ない分を作り、消えた分を除く)
+async function prepareLight(){
+  const [ids, have] = await Promise.all([dbGetAllKeys(), dbRun(openViewDB, ['light'], 'readonly', tx=>tx.objectStore('light').getAllKeys())]);
+  const haveSet = new Set(have), idSet = new Set(ids);
+  const gone = have.filter(id=>!idSet.has(id));
+  if(gone.length) await dropLight(gone);
+  const todo = ids.filter(id=>!haveSet.has(id));
+  try{
+    for(let i=0; i<todo.length; i++){
+      showPreparing(i+1, todo.length);
+      const full = await dbRun(openDB, [STORE], 'readonly', tx=>tx.objectStore(STORE).get(todo[i]));
+      if(full) await saveLight(full);
+      await new Promise(r=>setTimeout(r, 0)); // 描画とメモリ解放の機会を作る
+    }
+  }finally{ showPreparing(null); }
+}
+let reloading = Promise.resolve();
+function reloadSessions(){
+  // 起動直後の読み込みと同期が重なっても、準備を二重に走らせない
+  reloading = reloading.catch(()=>{}).then(async ()=>{
+    await prepareLight();
+    const list = await dbRun(openViewDB, ['light'], 'readonly', tx=>tx.objectStore('light').getAll());
+    for(const id of new Set(list.map(s=>s.infoId))){
+      if(id && !infoCache.has(id)) infoCache.set(id, await dbRun(openViewDB, ['info'], 'readonly', tx=>tx.objectStore('info').get(id)));
+    }
+    list.forEach(s=>{ if(s.infoId) s.daPayload.metricInfo = infoCache.get(s.infoId); });
+    sessions = list;
+  });
+  return reloading;
 }
 
 function uid(){
@@ -649,10 +756,9 @@ function closeMetricInfoModal(){
 //  左右: 前の列・次の列の同じ種類の画像(画像がない列は飛ばす。端では止まる)
 var viewerSessionIds = [];
 var viewerState = null; // {id, kind}
-function viewerImageUrl(id, kind){
+function viewerHasImage(id, kind){
   const s = sessions.find(x=>x.id===id);
-  if(!s || !s.daPayload) return null;
-  return kind==='block' ? s.daPayload.blockPhaseImageDataUrl : s.daPayload.trajectoryImageDataUrl;
+  return !!(s && s.images && s.images[kind]);
 }
 function ensureImageViewer(){
   let overlay = document.getElementById('imageViewerOverlay');
@@ -689,16 +795,22 @@ function ensureImageViewer(){
 }
 function viewerShow(){
   if(!viewerState) return;
-  const url = viewerImageUrl(viewerState.id, viewerState.kind);
-  if(!url) return;
-  document.getElementById('imageViewerImg').src = url;
+  // まず縮小画像を出し、原寸はその1件だけを読んで差し替える
+  const st = viewerState, id = st.id, kind = st.kind;
+  const img = document.getElementById('imageViewerImg');
+  const thumb = (thumbCache.get(id)||{})[kind];
+  if(thumb) img.src = thumb; else img.removeAttribute('src');
+  dbGetOne(id).then(full=>{
+    if(!full || viewerState!==st || st.id!==id || st.kind!==kind) return; // 待つ間に切り替わった
+    img.src = kind==='block' ? full.daPayload.blockPhaseImageDataUrl : full.daPayload.trajectoryImageDataUrl;
+  }).catch(e=>console.warn(e));
   const idx = viewerSessionIds.indexOf(viewerState.id);
   document.getElementById('imageViewerCaption').textContent =
     (viewerState.kind==='block' ? 'ブロック期3画像' : '軌道画像')
     + (idx>=0 ? '  ('+(idx+1)+'/'+viewerSessionIds.length+'列目)' : '');
 }
 function openImageViewerAt(id, kind){
-  if(!viewerImageUrl(id, kind)) return;
+  if(!viewerHasImage(id, kind)) return;
   const overlay = ensureImageViewer();
   viewerState = {id:id, kind:kind};
   viewerShow();
@@ -706,7 +818,7 @@ function openImageViewerAt(id, kind){
 }
 function viewerMoveKind(kind){
   if(!viewerState || viewerState.kind===kind) return;
-  if(!viewerImageUrl(viewerState.id, kind)) return; // この列にもう一方の画像がなければ動かない
+  if(!viewerHasImage(viewerState.id, kind)) return; // この列にもう一方の画像がなければ動かない
   viewerState.kind = kind;
   viewerShow();
 }
@@ -715,7 +827,7 @@ function viewerMoveColumn(step){
   let i = viewerSessionIds.indexOf(viewerState.id);
   if(i<0) return;
   for(i += step; i>=0 && i<viewerSessionIds.length; i += step){
-    if(viewerImageUrl(viewerSessionIds[i], viewerState.kind)){
+    if(viewerHasImage(viewerSessionIds[i], viewerState.kind)){
       viewerState.id = viewerSessionIds[i];
       viewerShow();
       return;
@@ -725,7 +837,7 @@ function viewerMoveColumn(step){
 }
 function closeImageViewer(){
   const overlay = document.getElementById('imageViewerOverlay');
-  if(overlay) overlay.classList.remove('active');
+  if(overlay){ overlay.classList.remove('active'); document.getElementById('imageViewerImg').removeAttribute('src'); }
   viewerState = null;
 }
 document.addEventListener('keydown', (e)=>{
@@ -1548,14 +1660,16 @@ function youtubeButtonHtml(s){
     + '<span class="tri">▶</span>YouTube</a>';
 }
 // 入力のたびに表全体を描き直すと入力中のフォーカスが外れるため、該当列のボタンと警告表示だけを更新する。
+// sessionIdを省くと全列
 function refreshYoutubeCell(sessionId){
-  const s = sessions.find(x=>x.id===sessionId);
-  if(!s) return;
+  const byId = new Map(sessions.map(s=>[s.id, s]));
   document.querySelectorAll('[data-ytcell]').forEach(td=>{
-    if(td.getAttribute('data-ytcell')===sessionId) td.innerHTML = youtubeButtonHtml(s);
+    const id = td.getAttribute('data-ytcell'), s = byId.get(id);
+    if(s && (sessionId===undefined || id===sessionId)) td.innerHTML = youtubeButtonHtml(s);
   });
   document.querySelectorAll('[data-ytinput]').forEach(td=>{
-    if(td.getAttribute('data-ytinput')!==sessionId) return;
+    const id = td.getAttribute('data-ytinput'), s = byId.get(id);
+    if(!s || (sessionId!==undefined && id!==sessionId)) return;
     const raw = String(s.youtubeUrl||'').trim();
     const bad = raw!=='' && !parseYoutubeUrl(raw);
     const inp = td.querySelector('input'); const warn = td.querySelector('.ytWarn');
@@ -1594,23 +1708,15 @@ function updateMemo(sessionId, text){
 /* v29: 全件を一度にメモリへ読み込み、巨大な1つの文字列にしてから保存していたため、件数が多いと
    「Out of Memory」でページが落ちていた。セッションを1件ずつDBから読み、1件ずつ文字列化して
    Blobの部品として積み上げる方式に変更した(出力ファイルの形式は従来と同じ)。 */
-async function dbGetAllKeys(){
-  const db = await openDB();
-  return new Promise((resolve, reject)=>{
-    const tx = db.transaction(STORE, 'readonly');
-    const req = tx.objectStore(STORE).getAllKeys();
-    req.onsuccess = ()=>resolve(req.result);
-    req.onerror = ()=>reject(req.error);
-  });
+function dbGetAllKeys(){
+  return dbRun(openDB, [STORE], 'readonly', tx=>tx.objectStore(STORE).getAllKeys());
 }
+// 1件まるごと(原寸画像を含む)。編集する項目は一覧用のデータの値にする
 async function dbGetOne(key){
-  const db = await openDB();
-  return new Promise((resolve, reject)=>{
-    const tx = db.transaction(STORE, 'readonly');
-    const req = tx.objectStore(STORE).get(key);
-    req.onsuccess = ()=>resolve(req.result);
-    req.onerror = ()=>reject(req.error);
-  });
+  const [full, light] = await Promise.all([dbRun(openDB, [STORE], 'readonly', tx=>tx.objectStore(STORE).get(key)), dbGetLight(key)]);
+  if(!full || !light) return full;
+  const {light:_mark, infoId, images, daPayload, ...fields} = light;
+  return {...fields, daPayload:full.daPayload};
 }
 async function exportAllSessions(){
   const btn = document.getElementById('backupExportBtn');
@@ -1823,8 +1929,10 @@ function buildPinBar(parsed){
       + '<div class="pinSwimmer" title="'+escapeHtml(sw)+'">'+(sw?escapeHtml(sw):'(未分類)')+'</div>'
       + '<div class="pinMemo" title="'+escapeHtml(m)+'">'+escapeHtml(m)+'</div></div>';
   }).join('');
+  pinWidthsReady = false;
   updatePinBar();
 }
+let pinWidthsReady = false; // 列の幅は、表を描き直したときと画面の大きさが変わったときだけ合わせる
 function updatePinBar(){
   const box = document.getElementById('pinBox');
   if(!box) return;
@@ -1838,14 +1946,16 @@ function updatePinBar(){
   const show = src.getBoundingClientRect().bottom <= stickyTop + 1;
   box.style.display = show ? 'flex' : 'none';
   if(!show) return;
-  const ths = table.querySelectorAll('thead th');
-  const cells = document.querySelectorAll('#pinInner .pinCell');
-  document.getElementById('pinLabel').style.width = ths[0].offsetWidth + 'px';
-  cells.forEach((c, i)=>{ if(ths[i+1]) c.style.width = ths[i+1].offsetWidth + 'px'; });
+  if(!pinWidthsReady){
+    const widths = Array.from(table.querySelectorAll('thead th'), th=>th.offsetWidth);
+    document.getElementById('pinLabel').style.width = widths[0] + 'px';
+    document.querySelectorAll('#pinInner .pinCell').forEach((c, i)=>{ if(widths[i+1]) c.style.width = widths[i+1] + 'px'; });
+    pinWidthsReady = true;
+  }
   document.getElementById('pinInner').style.transform = 'translateX(' + (-document.getElementById('tableWrap').scrollLeft) + 'px)';
 }
 window.addEventListener('scroll', updatePinBar, {passive:true});
-window.addEventListener('resize', updatePinBar);
+window.addEventListener('resize', ()=>{ pinWidthsReady = false; updatePinBar(); });
 document.getElementById('tableWrap').addEventListener('scroll', updatePinBar, {passive:true});
 
 // v34b: 指標のブロック分け(ユーザー指定の並びのまとまり)。
@@ -1866,6 +1976,34 @@ const METRIC_BLOCKS = [
   ['後ろ脚伸展角度(後ろ脚完全伸展時)','前脚脛傾斜(後ろ脚完全伸展時)','前脚伸展角度(離台時)']
 ];
 const METRIC_BLOCK_OF = (()=>{ const m = new Map(); METRIC_BLOCKS.forEach((g,i)=>g.forEach(l=>m.set(l,i))); return m; })();
+
+// 縮小画像の枠。大きさを先に決めておき、中身は列が画面に近づいたら入れる
+function thumbHtml(s, kind){
+  const size = s.images && s.images[kind];
+  if(!size) return '';
+  const w = Math.min(105, size[0]);
+  const src = (thumbCache.get(s.id)||{})[kind];
+  return '<img class="thumbImg" alt="画像を開く" width="'+w+'" height="'+Math.max(1, Math.round(w*size[1]/size[0]))+'"'
+    + (src ? ' src="'+src+'"' : ' data-thumb="'+escapeHtml(s.id)+'" data-kind="'+kind+'"')
+    + ' style="cursor:pointer" onclick="openImageViewerAt(\''+s.id+'\',\''+kind+'\')">';
+}
+let thumbObserver = null;
+function loadThumbs(){
+  if(thumbObserver) thumbObserver.disconnect();
+  thumbObserver = new IntersectionObserver(entries=>{
+    entries.filter(e=>e.isIntersecting).forEach(async ({target})=>{
+      thumbObserver.unobserve(target);
+      const id = target.dataset.thumb;
+      try{
+        if(!thumbCache.has(id)) thumbCache.set(id, dbRun(openViewDB, ['thumbs'], 'readonly', tx=>tx.objectStore('thumbs').get(id)));
+        const t = await thumbCache.get(id) || {};
+        thumbCache.set(id, t);
+        if(t[target.dataset.kind]) target.src = t[target.dataset.kind];
+      }catch(e){ thumbCache.delete(id); console.warn(e); }
+    });
+  }, {root:document.getElementById('tableWrap'), rootMargin:'0px 800px'});
+  document.querySelectorAll('img[data-thumb]').forEach(img=>thumbObserver.observe(img));
+}
 
 function renderTable(){
   const wrap = document.getElementById('tableWrap');
@@ -1903,7 +2041,6 @@ function renderTable(){
 
   let html = '<table id="compareTable"><thead><tr><th>指標</th>';
   list.forEach((s, i)=>{
-    const payload = s.daPayload;
     const isReferenceOnly = currentTab!==ALL_TAB && currentTab!==UNCLASSIFIED_TAB &&
       currentTab!==s.primarySwimmer && (s.referencedSwimmers||[]).includes(currentTab);
     html += '<th><div class="colHead">'
@@ -1944,14 +2081,12 @@ function renderTable(){
   html += '<tr class="sectionRow"><td>画像</td>' + list.map(s=>'<td class="ytCell" data-ytcell="'+escapeHtml(s.id)+'">'+youtubeButtonHtml(s)+'</td>').join('') + '</tr>';
   html += '<tr><td>軌道画像</td>';
   list.forEach(s=>{
-    const url = s.daPayload.trajectoryImageDataUrl;
-    html += '<td>'+(url ? '<img class="thumbImg" src="'+url+'" style="cursor:pointer" onclick="openImageViewerAt(\''+s.id+'\',\'traj\')">' : '-')+'</td>';
+    html += '<td>'+(thumbHtml(s, 'traj') || '-')+'</td>';
   });
   html += '</tr>';
   html += '<tr><td>ブロック期3画像</td>';
   list.forEach(s=>{
-    const url = s.daPayload.blockPhaseImageDataUrl;
-    html += '<td>'+(url ? '<img class="thumbImg" src="'+url+'" style="cursor:pointer" onclick="openImageViewerAt(\''+s.id+'\',\'block\')">' : '(未実施)')+'</td>';
+    html += '<td>'+(thumbHtml(s, 'block') || '(未実施)')+'</td>';
   });
   html += '</tr>';
 
@@ -1988,10 +2123,15 @@ function renderTable(){
 
   html += '</tbody></table>';
   wrap.innerHTML = html;
-  list.forEach(s=>refreshYoutubeCell(s.id));
+  refreshYoutubeCell();
+  loadThumbs();
   // v15: 既に入力済みのメモがある場合、最初から内容に応じた高さで表示する
   // (クリックして初めて正しい高さになる、という状態を避ける)。
-  wrap.querySelectorAll('textarea.memoBox').forEach(autoGrowMemoBox);
+  // 1つずつ高さを測って直すと、そのたびに表全体の配置を計算し直して遅いので、まとめて測ってから直す。
+  const memos = Array.from(wrap.querySelectorAll('textarea.memoBox')).filter(el=>el.value);
+  memos.forEach(el=>{ el.style.height = 'auto'; });
+  const heights = memos.map(el=>el.scrollHeight);
+  memos.forEach((el, i)=>{ el.style.height = heights[i]+'px'; });
   buildPinBar(parsed); // v34
 }
 
@@ -2013,7 +2153,7 @@ function render(){
    DAのJSON(daPayload)から画像データ(data:image/...)だけを除いたもの。除いた項目のパスは
    各セッションのremovedImagePathsに記録する。
    選択は「書き出す」を押した時に初めて確定する(全データは範囲を選んだ時点で書き出す)。 */
-const DE_VERSION = 'v34d';
+const DE_VERSION = 'v35';
 var nxState = null;   // {step:'scope'|'swimmers'|'pick', keys:Set(泳者キー), ids:Set(セッションid)}
 
 function nxKeyOf(s){ return s.primarySwimmer || UNCLASSIFIED_TAB; }
@@ -2069,8 +2209,13 @@ function dateStamp8(){
   return d.getFullYear()+p(d.getMonth()+1)+p(d.getDate());
 }
 // scope: 'all' | 'swimmers' | 'selected'。戻り値: {count, fileName}
-function nxExport(scope, list, swimmerLabels){
-  const recs = list.slice().sort(nxByOrder).map(nxBuildRecord);
+async function nxExport(scope, list, swimmerLabels){
+  // 1件ずつ読み、画像を除いてからためる
+  const recs = [];
+  for(const s of list.slice().sort(nxByOrder)){
+    const full = await dbGetOne(s.id);
+    if(full) recs.push(nxBuildRecord(full));
+  }
   const out = {
     app: 'DIVE EXPLORER',
     kind: 'numeric-export',
@@ -2276,10 +2421,10 @@ function nxToggleGroup(key){
   g.list.forEach(s=>{ if(allOn) nxState.ids.delete(s.id); else nxState.ids.add(s.id); });
   nxUpdate();
 }
-function nxChooseScope(scope){
+async function nxChooseScope(scope){
   if(!nxState) return;
   if(scope==='all'){
-    const r = nxExport('all', sessions.slice(), null);
+    const r = await nxExport('all', sessions.slice(), null);
     closeNumExport();
     alert(r.count+'件の数値データを書き出しました。\n'+r.fileName);
   }else if(scope==='swimmers'){
@@ -2288,16 +2433,16 @@ function nxChooseScope(scope){
     nxShowStep('pick');
   }
 }
-function nxDone(){
+async function nxDone(){
   if(!nxState) return;
   const list = nxSelectedSessions();
   if(list.length===0) return;
   let r;
   if(nxState.step==='swimmers'){
     const labels = nxGroups().filter(g=>nxState.keys.has(g.key)).map(g=>g.label);
-    r = nxExport('swimmers', list, labels);
+    r = await nxExport('swimmers', list, labels);
   }else{
-    r = nxExport('selected', list, null);
+    r = await nxExport('selected', list, null);
   }
   closeNumExport();
   alert(r.count+'件の数値データを書き出しました。\n'+r.fileName);
@@ -2343,7 +2488,8 @@ document.getElementById('tableWrap').addEventListener('click', (e)=>{
 });
 
 (async function init(){
-  await reloadSessions();
+  try{ await reloadSessions(); }
+  catch(e){ console.error(e); alert('データを読み込めませんでした: '+(e && e.message ? e.message : e)+'\nデータは消えていません。ページを開き直してください。'); return; }
   render();
 })();
 </script>

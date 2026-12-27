@@ -33,4 +33,4 @@
 
 `sync/` を写し、`app.js` の `appId`・`appName`・項目名と、データの読み書きの関数を、そのアプリのものに変える。アプリの保存で `saved(id)`、削除で `deleted(id)` を呼ぶ。
 
-テスト:`node tests/sync.test.cjs`
+テスト:`node tests/sync.test.cjs`(旧版の `index.html` を引数で渡すと、表と書き出しも比べる)

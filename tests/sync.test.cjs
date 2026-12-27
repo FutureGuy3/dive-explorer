@@ -1,4 +1,4 @@
-// Google ドライブ同期の自動テスト。node tests/sync.test.cjs(Playwright が要る)
+// Google ドライブ同期の自動テスト。node tests/sync.test.cjs [比べる旧版の index.html](Playwright が要る)
 // Google の応答だけを偽物にして、同じドライブを2台(2つのブラウザの環境)で使う。
 const { chromium } = require('playwright');
 const http = require('http');
@@ -9,6 +9,7 @@ const assert = require('assert');
 const ROOT = path.join(__dirname, '..');
 const TYPES = { html: 'text/html', js: 'text/javascript', css: 'text/css', json: 'application/json', png: 'image/png' };
 const server = http.createServer((req, res) => {
+  if (req.url.endsWith('/old.html') && process.argv[2]) { res.writeHead(200, { 'content-type': 'text/html' }).end(fs.readFileSync(process.argv[2])); return; }
   const file = path.join(ROOT, new URL(req.url, 'http://x').pathname.replace(/^\/dive-explorer\//, '') || 'index.html');
   if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404).end(); return; }
   res.writeHead(200, { 'content-type': TYPES[path.extname(file).slice(1)] || 'text/plain' }).end(fs.readFileSync(file));
@@ -57,9 +58,9 @@ async function device(browser, drive) {
 
 const html = (n, size = 100) => ({ name: `DA_${n}.html`, mimeType: 'text/html', buffer: Buffer.from(`<script type="application/json" id="da-export-data">${JSON.stringify({
   appVersion: 'v140c', exportedAt: `2026-01-0${n}T00:00:00.000Z`, videoFileName: `v${n}.mp4`, resultCopyLines: [`2026/1/${n}　選手${n}@メモ　60kg`, '離台時の水平速度: 4.10 m/s'],
-  state: { swimmerMemo: `選手${n}@メモ` }, trajectoryImageDataUrl: `data:image/png;base64,${'A'.repeat(size)}` })}</script>`) });
+  state: { swimmerMemo: `選手${n}@メモ` }, trajectoryImageDataUrl: typeof size === 'string' ? size : `data:image/png;base64,${'A'.repeat(size)}` })}</script>`) });
 const load = async (page, ...files) => { const before = (await all(page)).length; await page.setInputFiles('#importBox', files); await page.waitForFunction((n) => sessions.length === n, before + files.length); };
-const all = (page) => page.evaluate(async () => (await dbGetAll()).sort((a, b) => a.order - b.order));
+const all = (page) => page.evaluate(async () => (await Promise.all((await dbGetAllKeys()).map(dbGetOne))).sort((a, b) => a.order - b.order));
 const settle = (page) => page.waitForTimeout(60);
 async function sync(page) {
   await page.locator('#syncBtn').click();
@@ -162,6 +163,28 @@ async function sync(page) {
       await load(a, html(1)); await sync(a); await a.evaluate(() => { window.render = () => new Promise((_, no) => setTimeout(() => no(new Error('x')), 700)); });
       await a.locator('#syncBtn').click(); await a.locator('#syncDialog p', { hasText: '画面を更新しています' }).waitFor(); assert.equal(await a.locator('#syncDialog button').count(), 0);
       await a.locator('#syncDialog button', { hasText: '閉じる' }).waitFor(); assert.match(await a.locator('#syncDialog p').innerText(), /同期が終わりました[\s\S]*開き直して/);
+    });
+    test('起動と編集では原寸画像を読まない。縮小画像を出し、開いたときだけ原寸を読む', async (a) => {
+      const png = await a.evaluate(() => { const c = document.createElement('canvas'); c.width = 1920; c.height = 1080; c.getContext('2d').fillRect(9, 9, 900, 900); return c.toDataURL(); });
+      await load(a, html(1, png), html(2, png)); await a.reload(); await a.locator('#compareTable').waitFor();
+      await a.evaluate(() => { window.fullReads = 0; const get = IDBObjectStore.prototype.get; IDBObjectStore.prototype.get = function (k) { if (this.name === 'sessions') window.fullReads += 1; return get.call(this, k); }; return reloadSessions().then(render); });
+      const thumb = a.locator('.thumbImg').first(); await a.waitForFunction(() => /^data:image\/jpeg/.test(document.querySelector('.thumbImg').src)); assert.equal(await thumb.evaluate((i) => i.naturalWidth), 315);
+      await a.evaluate(() => updateMemo(sessions[0].id, 'x')); await a.waitForTimeout(500); assert.equal(await a.evaluate(() => fullReads), 0);
+      assert(!(await a.evaluate(() => JSON.stringify(sessions))).includes('data:image'));
+      await thumb.click(); await a.waitForFunction((u) => document.getElementById('imageViewerImg').src === u, png); assert.equal(await a.evaluate(() => fullReads), 1);
+      await a.keyboard.press('ArrowRight'); await a.waitForFunction(() => /2\/2/.test(document.getElementById('imageViewerCaption').textContent) && fullReads === 2);
+      await a.keyboard.press('Escape'); await a.reload(); await a.locator('#compareTable').waitFor(); assert.equal((await all(a))[0].memo, 'x'); assert.equal((await all(a))[0].daPayload.trajectoryImageDataUrl, png);
+    });
+    if (process.argv[2]) test('旧版で保存したデータをそのまま引き継ぐ。表と、数値データの書き出しは旧版と同じ', async (a) => {
+      await a.evaluate(async () => { for (const d of await indexedDB.databases()) indexedDB.deleteDatabase(d.name); });
+      const view = async () => ({ table: await a.evaluate(() => [...document.querySelectorAll('#compareTable tr')].map((r) => [...r.cells].map((c) => c.innerText + [...c.querySelectorAll('input,textarea')].map((i) => i.value))).filter((r) => r)), numeric: await (async () => {
+        const [d] = await Promise.all([a.waitForEvent('download'), a.evaluate(() => { nxExport('all', sessions.slice(), null); })]);
+        const o = JSON.parse(fs.readFileSync(await d.path(), 'utf8')); delete o.exportedAt; delete o.appVersion; return o; })() });
+      await a.goto(`${server.url}old.html`); await a.locator('#syncBtn').waitFor(); await a.setInputFiles('#importBox', [html(1), html(2), html(3)]); await a.waitForFunction(() => sessions.length === 3);
+      await a.evaluate(async () => { const s = [...sessions].sort((x, y) => x.order - y.order); updateMemo(s[0].id, '一行目\n二行目'); updateYoutubeUrl(s[1].id, 'https://youtu.be/abcdefghijk'); await new Promise((r) => setTimeout(r, 600)); s[2].primarySwimmer = '別名'; await dbPut(s[2]); await reloadSessions(); render(); });
+      const before = await view(); const raw = await a.evaluate(async () => (await dbGetAll()).sort((x, y) => x.order - y.order));
+      await a.goto(server.url); await a.locator('#compareTable').waitFor();
+      const after = await view(); assert.deepEqual(after, before); assert.equal(after.numeric.count, 3); assert.deepEqual(await all(a), raw);
     });
     // 互いに関係しないので、3つずつ並べて走らせる
     await Promise.all([0, 1, 2].map(async () => { while (tests.length) await tests.shift()(); }));
