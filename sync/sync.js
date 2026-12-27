@@ -20,6 +20,8 @@ export function createSync(adapter) {
   const connection = createConnection(key('google'));
   let applying = false; // 同期そのものによる保存を、利用者の変更として数えない
   let running = false;
+  // get が軽いデータを返すアプリでは、中身をまるごと返す getFull も渡す
+  const getFull = adapter.getFull || adapter.get;
 
   /* ---------- 利用者の変更の記録(アプリの保存・削除から呼ぶ) ---------- */
 
@@ -89,7 +91,7 @@ export function createSync(adapter) {
       const k = mine.records[id].k;
       if (!k || remote.records[id] || !waiting.get(k)?.length) continue;
       const to = waiting.get(k).shift();
-      const record = await adapter.get(id);
+      const record = await getFull(id);
       const theirs = plainValues(remote.records[to].f);
       const merged = { ...record, ...theirs, ...adapter.mergeDuplicate(record, theirs), id: to };
       await adapter.put(merged);
@@ -116,7 +118,7 @@ export function createSync(adapter) {
     const send = alive.filter((id) => ids.has(id) && !bodies.has(id));
     for (const [i, id] of send.entries()) {
       progress(`送っています ${i + 1} / ${send.length}`, i / send.length);
-      const record = await adapter.get(id);
+      const record = await getFull(id);
       await drive.write({ name: `${adapter.fileName(record)}__${id}.json`, kind: 'record', key: id, data: body(record) });
       done.sent += 1;
     }
