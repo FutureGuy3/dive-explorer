@@ -10,6 +10,9 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#0b0f0e">
+<!-- Google ドライブとの同期(docs/sync.md) -->
+<link rel="stylesheet" href="sync/sync.css">
+<script type="module" src="sync/app.js"></script>
 <style>
   /* 配色・トークンはDIVE ANALYZER(DA)のものをそのまま踏襲する。 */
   :root{
@@ -356,6 +359,7 @@
     </div>
     <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;align-items:center;">
       <button class="btn small" id="backupToggleBtn">▼</button>
+      <button class="btn small" id="syncBtn" hidden>同期</button>
       <button class="btn small" id="reorderBtn" disabled>並べ替え</button>
       <button class="btn primary" id="importBtn">DAのhtml読み込み</button>
     </div>
@@ -367,6 +371,7 @@
     <button class="btn small" id="backupImportBtn">バックアップを読み込む</button>
     <button class="btn small warn" id="bulkDelBtn" disabled>選択削除</button>
     <button class="btn small warn" id="deleteAllBtn">全データを削除</button>
+    <div id="syncStatus" hidden></div>
   </div>
 
   <div id="tabsBar"></div>
@@ -438,16 +443,17 @@ async function dbPut(session){
   return new Promise((resolve, reject)=>{
     const tx = db.transaction(STORE, 'readwrite');
     tx.objectStore(STORE).put(session);
-    tx.oncomplete = ()=>resolve();
+    tx.oncomplete = ()=>{ if(window.deSync) deSync.saved(session.id); resolve(); };
     tx.onerror = ()=>reject(tx.error);
   });
 }
-async function dbDelete(id){
+// localOnly: この端末からだけ消す(同期しても、ほかの端末やGoogleドライブからは消さない)
+async function dbDelete(id, localOnly){
   const db = await openDB();
   return new Promise((resolve, reject)=>{
     const tx = db.transaction(STORE, 'readwrite');
     tx.objectStore(STORE).delete(id);
-    tx.oncomplete = ()=>resolve();
+    tx.oncomplete = ()=>{ if(window.deSync && !localOnly) deSync.deleted(id); resolve(); };
     tx.onerror = ()=>reject(tx.error);
   });
 }
@@ -800,7 +806,7 @@ function loadTabOrder(){
   }catch(e){ return []; }
 }
 function saveTabOrder(arr){
-  try{ localStorage.setItem(TAB_ORDER_KEY, JSON.stringify(arr)); return true; }
+  try{ localStorage.setItem(TAB_ORDER_KEY, JSON.stringify(arr)); if(window.deSync) deSync.saved('#app'); return true; }
   catch(e){ return false; }
 }
 function getSwimmerNames(){
@@ -1681,8 +1687,10 @@ async function importAllSessions(file){
 async function deleteAllSessions(){
   if(sessions.length===0){ alert('削除するセッションがありません。'); return; }
   if(!confirm('全'+sessions.length+'件のセッションを完全に削除します。元に戻せません。よろしいですか?')) return;
+  const localOnly = !!window.deSync && deSync.connected() &&
+    !confirm('Googleドライブと、同期しているほかの端末からも消しますか?\n\nOK: 次の同期で、すべてから消します\nキャンセル: この端末からだけ消します(次に同期すると、また戻ります)');
   for(const s of sessions){
-    await dbDelete(s.id);
+    await dbDelete(s.id, localOnly);
   }
   currentTab = ALL_TAB;
   await reloadSessions();
