@@ -38,7 +38,7 @@ const sync = createSync({
   setAppValues: (v) => { if (v.tabOrder) window.saveTabOrder(v.tabOrder); },
   loadState: () => stateStore('readonly', (s) => s.get('state')),
   saveState: (state) => stateStore('readwrite', (s) => s.put(state, 'state')),
-  changed: async () => { await window.reloadSessions(); window.render(); },
+  changed: async () => { await window.reloadSessions(); await window.render(); },
 });
 
 window.deSync = sync;
