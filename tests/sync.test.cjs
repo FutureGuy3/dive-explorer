@@ -89,7 +89,7 @@ async function sync(page) {
       assert.equal(a.url(), server.url); assert.equal(live(drive, 'folder').length, 1);
       assert.match(await sync(b), /2件を受け取りました/);
       assert.deepEqual(await all(b), await all(a)); assert.equal((await all(b))[0].memo, 'めも');
-      const n = drive.n; assert.equal(await sync(a), '同期しました。'); assert.equal(drive.consents, 2); assert(drive.n - n <= 1, '変わらなければ中身は送らない');
+      const n = drive.n; assert.equal(await sync(a), '同期が終わりました。'); assert.equal(drive.consents, 2); assert(drive.n - n <= 1, '変わらなければ中身は送らない');
     });
     test('別々の編集は両方残る。同じ項目は後の編集が勝つ', async (a, b) => {
       await load(a, html(1), html(2)); await sync(a); await sync(b);
@@ -157,6 +157,11 @@ async function sync(page) {
       const o = JSON.parse(fs.readFileSync(await d.path(), 'utf8')); assert.deepEqual(o.sessions.sort((x, y) => x.order - y.order), await all(a));
       await sync(a); await b.setInputFiles('#backupImportBox', await d.path()); await b.waitForFunction(() => sessions.length === 2);
       await sync(b); assert.equal((await all(b)).length, 2);
+    });
+    test('表の作り直しが遅くても失敗しても、終わったことが分かり、閉じられる', async (a) => {
+      await load(a, html(1)); await sync(a); await a.evaluate(() => { window.render = () => new Promise((_, no) => setTimeout(() => no(new Error('x')), 700)); });
+      await a.locator('#syncBtn').click(); await a.locator('#syncDialog p', { hasText: '画面を更新しています' }).waitFor(); assert.equal(await a.locator('#syncDialog button').count(), 0);
+      await a.locator('#syncDialog button', { hasText: '閉じる' }).waitFor(); assert.match(await a.locator('#syncDialog p').innerText(), /同期が終わりました[\s\S]*開き直して/);
     });
     // 互いに関係しないので、3つずつ並べて走らせる
     await Promise.all([0, 1, 2].map(async () => { while (tests.length) await tests.shift()(); }));
